@@ -1,7 +1,7 @@
 # sloplogd tests
 
-Shared rules, deadlines and quality gates: [TESTING.md](../TESTING.md). Statements that cite
-STATUS.md for a result from before 2026-12-22 mean [STATUS-ARCHIVE.md](../STATUS-ARCHIVE.md).
+Shared rules, deadlines and quality gates: [TESTING.md](https://github.com/Slopinux/slopinux/blob/main/docs/TESTING.md). Statements that cite
+STATUS.md for a result from before 2026-12-22 mean [STATUS-ARCHIVE.md](https://github.com/Slopinux/slopinux/blob/main/docs/STATUS-ARCHIVE.md).
 
 - `make sloplogd-test` (part of `make check`) — `tests/sloplogd/test_sloplogd.py` starts the daemon with
   its sockets and journal in `build/` and speaks the protocol itself: managed records, filters, queries by

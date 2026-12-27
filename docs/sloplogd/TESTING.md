@@ -28,17 +28,20 @@ STATUS.md for a result from before 2026-12-22 mean [STATUS-ARCHIVE.md](https://g
   `journal_walk`; it requires every file and at least the same number of valid records in
   all three builds, and fails on a crash, trap or timeout. Report in
   `build/reports/journal-fuzz-*.txt` (D-058).
-  In its own repository all three run too, with an SDK from `sdk-3` on. With a `sloplibc.lock` the debug
+  All three need an SDK from `sdk-3` on. With a `sloplibc.lock` the debug
   build is left out, because that library's release has no debug allocator (D-273).
-- In its own repository `make run-tests` boots Slopinux in QEMU and runs `tests/sloplogd/boot.sl`:
+- `make run-tests` boots Slopinux in QEMU and runs `tests/sloplogd/boot.sl`:
   `slopinit` sends what the script prints; it must be in the journal in `/var/log/slop`, also after a
   restart of the daemon and after a torn record, and the journal and the sockets must have their modes.
-  Here `make run-test-sdk` runs it.
+  In Slopinux/slopinux `make run-test-sdk` runs it.
 
 ## Suites that stay in Slopinux/slopinux
 
-They run it with programs of other components. After the move they take the pinned package. It has no
-UBSan build, so `journal-chain-test-ubsan` and the UBSan images then have the ordinary `sloplogd` (D-249).
+They run it with programs of other components. Until the images there take the published package, they
+build the copy of these files in that repository, which nobody edits any more. **So no test there sees a
+change that is made here.** Before the release of a changed program, run `journal-chain-test` and
+`run-test-slopinit` in a checkout of Slopinux/slopinux with `sloplogd/` and `tests/sloplogd/` from here
+copied over its own. The package has no UBSan build, so `journal-chain-test-ubsan` and the UBSan images then have the ordinary `sloplogd` (D-249).
 
 | Suite | Needs |
 |---|---|

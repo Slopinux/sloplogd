@@ -42,8 +42,8 @@ Only verified facts, current state only: replace outdated text, do not add a log
 
 ## Next tasks
 
-1. Move to its own repository ([the steps](https://github.com/Slopinux/slopinux/blob/main/docs/DECENTRALIZATION.md#moving-a-component), D-273).
-   The files are in the [pull request](https://github.com/Slopinux/sloplogd/pull/1) there, which builds
-   with `sdk-3`. The first release there is 0.1.1. `sloplog` and `stage6-journal-record` wait for it,
-   because they pin the header (D-272).
+1. 0.1.1 of 2026-12-27 is the first release from this repository, and it is in `dev`. Next, in
+   Slopinux/slopinux: use the published package and remove the copy of these files
+   ([the steps](https://github.com/Slopinux/slopinux/blob/main/docs/DECENTRALIZATION.md#moving-a-component), D-273).
+   The repositories of `sloplog` and `slopinit` pin its header (D-272).
 2. Stage 7: kernel log capture and priorities.

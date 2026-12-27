@@ -25,8 +25,8 @@ least one trusted file. Total storage remains `max_file_size * keep_files`.
   and restart sequence recovery. QEMU `run-test-slopinit` checks isolated
   private files and survival of managed `hello` output.
 
-Decisions that apply only to sloplog. Numbers are shared with every other
-decision file; the rules and the index of all decisions are in
+Decisions that apply only to sloplogd. A new one takes the next number `sloplogd-NNN`, beginning with 001.
+Those with a number `D-NNN` were made in Slopinux/slopinux; the rules and the index of these are in
 [docs/DECISIONS.md](https://github.com/Slopinux/slopinux/blob/main/docs/DECISIONS.md).
 
 ---

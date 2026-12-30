@@ -12,7 +12,10 @@ STATUS.md for a result from before 2026-12-22 mean [STATUS-ARCHIVE.md](https://g
   (D-147).
 - `make sloplogd-test-ubsan` (part of `make check`) — the same with `sloplogd-ubsan` (`SLOPLOG_LOGD`) and
   `ratelimit-test-ubsan` (`SLOPLOG_RATELIMIT_TEST`).
-- Both run `journal-test` (the format, CRC32C, recovery, rotation, injected `ENOSPC` and `EIO`) and
+- Both ask the daemon while four programs write to `log.sock`, and then to `/dev/log`, without a pause
+  (sloplogd-001).
+- Both run `journal-test` (the format, CRC32C, recovery, a batch of records cut at every byte, rotation,
+  injected `ENOSPC` and `EIO`) and
   `ratelimit-test`: more than 64 `/dev/log` uids, slot reclaim and LRU eviction with an explicit clock,
   because the unprivileged suite cannot send foreign `SCM_CREDENTIALS` (#69).
 - Both also send every message of `tests/sloplogd/messages.py`: managed records with and without

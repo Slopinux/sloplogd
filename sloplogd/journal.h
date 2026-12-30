@@ -32,7 +32,8 @@
  *
  * The active file is <dir>/journal.log. Rotation renames it to journal.log.1 and
  * older files shift up; keep_files counts the active file plus the rotated ones.
- * Every active-file record is written with one write(2) followed by fsync(2).
+ * Every record is written with one write(2). Records that arrive together share one
+ * fsync(2), which comes before the file is rotated (sloplogd-001).
  */
 
 #define JOURNAL_MAGIC_SIZE 8
@@ -75,8 +76,10 @@ struct journal_store {
     unsigned int keep_files;
     int fd;
     unsigned long long current_size;
+    unsigned long long synced_size; /* what the last fsync(2) covers */
+    unsigned int unsynced;          /* records after synced_size */
     unsigned long long next_seq;
-    unsigned long long disk_drops;
+    unsigned long long disk_drops; /* records that could not be stored */
 };
 
 /* CRC32C (Castagnoli), reflected polynomial 0x82F63B78. Exposed for the unit test. */
@@ -106,11 +109,18 @@ int journal_open(struct journal_store *store, const char *dir,
 void journal_close(struct journal_store *store);
 
 /*
- * Append one record, assigning its sequence number. The record is synced before this
- * returns. On failure the active file is truncated back to its previous length, the
- * disk-drop counter grows, and -1 is returned with errno set. A caller may retry.
+ * Append one record, assigning its sequence number. It is safe only after
+ * journal_sync(). On failure the active file is truncated back to its previous length,
+ * the disk-drop counter grows, and -1 is returned with errno set. A caller may retry.
  */
 int journal_append(struct journal_store *store, struct journal_record *record);
+
+/*
+ * Sync the records appended since the last call, if there are any. On failure all of
+ * them are cut off and counted as disk drops, and -1 is returned with errno set. Their
+ * sequence numbers are not used again.
+ */
+int journal_sync(struct journal_store *store);
 
 /* Return 0 to continue, non-zero to stop the walk (journal_walk returns that value). */
 typedef int (*journal_visit)(const struct journal_record *record, void *context);

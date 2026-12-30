@@ -7,6 +7,10 @@
  * records use kernel-supplied SCM_CREDENTIALS and a sanitized sender-declared ident;
  * that ident is never a managed service name. Records are appended to
  * /var/log/slop/journal.log with a checksum and fsync.
+ *
+ * Each round of the main loop answers one query, reads a limited amount from every
+ * writer and then syncs what it stored, so no writer can keep the others or a reader
+ * waiting. A query and the next read come after that sync (sloplogd-001).
  */
 
 #include <errno.h>
@@ -30,6 +34,7 @@
 #include "sloplogd.h"
 
 #define KNOWN_SERVICES 64
+#define DEVLOG_ROUND_MAX 16 /* datagrams read in one round */
 
 struct log_ingest {
     int fd;
@@ -60,8 +65,7 @@ static struct journal_store journal;
 static struct journal_store untrusted;
 static struct rate_table byte_limits;
 static unsigned long long byte_drops;
-static unsigned long long trusted_drops;
-static unsigned long long untrusted_drops;
+static unsigned long long untrusted_drops; /* without those of untrusted.disk_drops */
 static struct sloplog_config configuration;
 #define SLOPLOG_INGEST_CLIENTS 4
 static struct log_ingest ingest_clients[SLOPLOG_INGEST_CLIENTS];
@@ -240,14 +244,8 @@ static void add_entry(int trusted, unsigned int origin, unsigned long long times
         }
     }
     ring->next_seq = journal.next_seq;
-    if (journal_append(ring, &record) != 0) {
-        if (trusted)
-            trusted_drops++;
-        else
-            untrusted_drops++;
-        return;
-    }
-    journal.next_seq = ring->next_seq;
+    if (journal_append(ring, &record) == 0)
+        journal.next_seq = ring->next_seq;
 }
 
 static int parse_header(struct log_ingest *client, char *line)
@@ -378,39 +376,39 @@ static void ingest_process(struct log_ingest *client)
     }
 }
 
+static void ingest_close(struct log_ingest *client)
+{
+    (void)close(client->fd);
+    client->fd = -1;
+    client->len = 0;
+    client->have_header = 0;
+}
+
+/* One read, so at most one buffer of a client's records waits for the round's sync. */
 static void ingest_read(struct log_ingest *client)
 {
-    while (client->fd >= 0 && client->len < sizeof client->buffer) {
-        ssize_t n = read(client->fd, client->buffer + client->len,
-                         sizeof client->buffer - client->len);
+    ssize_t n;
 
-        if (n > 0) {
-            client->len += (size_t)n;
-            ingest_process(client);
-            continue;
-        }
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-            return;
-        (void)close(client->fd);
-        client->fd = -1;
-        client->len = 0;
-        client->have_header = 0;
+    do {
+        n = read(client->fd, client->buffer + client->len,
+                 sizeof client->buffer - client->len);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        return;
+    if (n <= 0) {
+        ingest_close(client);
         return;
     }
-    if (client->len == sizeof client->buffer) {
-        /* A record that cannot fit is a protocol violation. */
-        (void)close(client->fd);
-        client->fd = -1;
-        client->len = 0;
-        client->have_header = 0;
-    }
+    client->len += (size_t)n;
+    ingest_process(client);
+    /* A record that cannot fit is a protocol violation. */
+    if (client->fd >= 0 && client->len == sizeof client->buffer)
+        ingest_close(client);
 }
 
 static void devlog_read(int fd)
 {
-    for (;;) {
+    for (unsigned int count = 0; count < DEVLOG_ROUND_MAX; count++) {
         char buffer[JOURNAL_DATA_MAX + 1];
         union {
             struct cmsghdr align;
@@ -718,7 +716,7 @@ static void handle_query(int fd)
                  journal.next_seq, journal.disk_drops + untrusted.disk_drops, oversized_datagrams,
                  rate_limited_datagrams, spoofed_idents, missing_credentials,
                  malformed_datagrams, refused_ingest_connections,
-                 trusted_drops, untrusted_drops, byte_drops);
+                 journal.disk_drops, untrusted_drops + untrusted.disk_drops, byte_drops);
     if (n > 0 && (size_t)n < sizeof footer)
         (void)slop_write_all(fd, footer, (size_t)n);
     (void)close(fd);
@@ -867,6 +865,8 @@ int main(void)
             if (ingest_clients[i].fd >= 0 && fds[3 + i].revents != 0)
                 ingest_read(&ingest_clients[i]);
         }
+        (void)journal_sync(&journal);
+        (void)journal_sync(&untrusted);
         if (fds[0].revents & POLLIN) {
             int fd = accept4(ingest_listener, NULL, NULL,
                              SOCK_CLOEXEC | SOCK_NONBLOCK);

@@ -97,8 +97,9 @@ static unsigned int walk_records(const struct journal_store *store,
     return state->count;
 }
 
-static void add_text(struct journal_store *store, const char *service,
-                     const char *text)
+/* Append without a sync, as sloplogd does within one round. */
+static void append_text(struct journal_store *store, const char *service,
+                        const char *text)
 {
     struct journal_record record;
 
@@ -109,6 +110,14 @@ static void add_text(struct journal_store *store, const char *service,
     record.gid = 0;
     if (journal_append(store, &record) != 0)
         (void)printf("journal-test: append failed: errno %d\n", errno);
+}
+
+static void add_text(struct journal_store *store, const char *service,
+                     const char *text)
+{
+    append_text(store, service, text);
+    if (journal_sync(store) != 0)
+        (void)printf("journal-test: sync failed: errno %d\n", errno);
 }
 
 static void test_format(void)
@@ -326,15 +335,154 @@ static void test_write_failure(const char *dir)
         record.origin = JOURNAL_ORIGIN_MANAGED;
         record.stream = JOURNAL_STREAM_OUT;
         errno = 0;
-        check(journal_append(&store, &record) == -1 && errno == EIO,
-              "an injected fsync failure fails the append");
+        check(journal_append(&store, &record) == 0 &&
+                  journal_sync(&store) == -1 && errno == EIO,
+              "an injected fsync failure fails the sync");
     }
     check(store.disk_drops == 2, "a failed fsync increments disk_drops");
     add_text(&store, "fault", "four");
-    check(store.next_seq == 3, "the journal recovers after write failures");
+    check(store.next_seq == 4,
+          "the journal recovers after write failures, without using a number twice");
     check(walk_records(&store, NULL, &state) == 2,
           "records written after a failure are readable");
     journal_close(&store);
+}
+
+static off_t file_size(const char *path)
+{
+    struct stat st;
+
+    return stat(path, &st) == 0 ? st.st_size : -1;
+}
+
+static int write_file(const char *path, const char *data, size_t length)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int status;
+
+    if (fd < 0)
+        return -1;
+    status = length == 0 || write(fd, data, length) == (ssize_t)length ? 0 : -1;
+    return close(fd) == 0 ? status : -1;
+}
+
+/* Several records share one fsync (sloplogd-001). */
+/* The sync before a rotation can fail. If the next record then has room, nothing is rotated: the
+ * records that were safe stay, in a journal of one file and in the oldest of several. */
+static void test_room_after_failure(const char *dir, unsigned int files)
+{
+    struct journal_store store;
+    struct walk_state state;
+    char big[3971];
+    unsigned long long last;
+
+    memset(big, 'x', sizeof big - 1);
+    big[sizeof big - 1] = '\0';
+    clean_store(dir);
+    check(journal_open(&store, dir, 8192, files) == 0, "open a journal for a failed sync before a rotation");
+    if (store.fd < 0)
+        return;
+    if (files > 1) { /* the oldest file, which a rotation would remove */
+        add_text(&store, "old", big);
+        add_text(&store, "old", big);
+    }
+    add_text(&store, "test", big);
+    append_text(&store, "test", big);
+    journal_test_fail_next_fsync(EIO);
+    append_text(&store, "test", "this one has room when the second one is gone, and needs it "
+                "only as long as that is there; so it is long enough: 0123456789012345678901234567890123456789");
+    last = store.next_seq - 1;
+    check(store.disk_drops == 1, "only the record that was not synced is lost");
+    check(journal_sync(&store) == 0, "sync after the failure");
+    journal_close(&store);
+    check(journal_open(&store, dir, 8192, files) == 0, "open that journal again");
+    check(walk_records(&store, NULL, &state) == (files > 1 ? 4U : 2U) && state.first_seq == 1 &&
+              state.last_seq == last,
+          "what was safe before a failed sync stays when the next record has room");
+    journal_close(&store);
+}
+
+static void test_batch(const char *dir)
+{
+    struct journal_store store;
+    struct walk_state state;
+    char path[JOURNAL_PATH_MAX];
+    char bytes[1024];
+    off_t end[4];
+    off_t size;
+    unsigned int whole;
+    int good = 1;
+    int fd;
+
+    clean_store(dir);
+    check(journal_open(&store, dir, 1024 * 1024, 4) == 0,
+          "open a journal for the batch tests");
+    if (store.fd < 0 || make_path(path, sizeof path, dir, "journal.log") != 0)
+        return;
+    add_text(&store, "batch", "safe");
+    end[0] = file_size(path);
+    append_text(&store, "batch", "two");
+    append_text(&store, "batch", "three");
+    append_text(&store, "batch", "four");
+    journal_test_fail_next_fsync(EIO);
+    errno = 0;
+    check(journal_sync(&store) == -1 && errno == EIO,
+          "one sync covers the whole batch");
+    check(store.disk_drops == 3, "a failed sync counts every record of the batch");
+    check(file_size(path) == end[0] && walk_records(&store, NULL, &state) == 1,
+          "a failed sync keeps what was safe before the batch");
+    check(journal_sync(&store) == 0 && store.disk_drops == 3,
+          "a sync without new records does nothing");
+
+    /* A power cut may leave any part of a batch that was not synced. */
+    append_text(&store, "batch", "five");
+    end[1] = file_size(path);
+    append_text(&store, "batch", "six");
+    end[2] = file_size(path);
+    append_text(&store, "batch", "seven");
+    end[3] = file_size(path);
+    check(journal_sync(&store) == 0, "sync a batch of three records");
+    journal_close(&store);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    check(fd >= 0 && end[3] <= (off_t)sizeof bytes &&
+              read(fd, bytes, sizeof bytes) == (ssize_t)end[3],
+          "read the journal with the batch");
+    if (fd >= 0)
+        (void)close(fd);
+    for (size = end[3]; size >= end[0]; size--) {
+        whole = 0;
+        while (whole < 3 && end[whole + 1] <= size)
+            whole++;
+        if (write_file(path, bytes, (size_t)size) != 0 ||
+            journal_open(&store, dir, 1024 * 1024, 4) != 0) {
+            good = 0;
+            break;
+        }
+        if (walk_records(&store, NULL, &state) != whole + 1 ||
+            file_size(path) != end[whole])
+            good = 0;
+        journal_close(&store);
+    }
+    check(good, "a batch cut at any byte keeps every complete record");
+
+    /* Rotation closes the file, so it syncs first. */
+    clean_store(dir);
+    check(journal_open(&store, dir, 400, 3) == 0,
+          "open a small journal for a batch across a rotation");
+    if (store.fd < 0)
+        return;
+    while (file_size(path) < 350)
+        append_text(&store, "batch", "before the rotation");
+    whole = (unsigned int)store.next_seq - 1;
+    journal_test_fail_next_fsync(EIO);
+    append_text(&store, "batch", "after the rotation, and long enough to need it");
+    check(store.disk_drops == whole, "rotation syncs the records before it");
+    check(journal_sync(&store) == 0 && walk_records(&store, NULL, &state) == 1 &&
+              state.first_seq == whole + 1,
+          "a failed sync at a rotation does not lose the next record");
+    journal_close(&store);
+    test_room_after_failure(dir, 1);
+    test_room_after_failure(dir, 2);
 }
 
 int main(int argc, char **argv)
@@ -352,6 +500,7 @@ int main(int argc, char **argv)
     test_recovery(argv[1]);
     test_rotation(argv[1]);
     test_write_failure(argv[1]);
+    test_batch(argv[1]);
     if (failures != 0) {
         (void)printf("journal-test: FAIL (%d checks)\n", failures);
         return 1;

@@ -2,7 +2,7 @@
  * Disk-backed journal storage for sloplogd (Stage 6 #7, D-048). The format is
  * documented in journal.h; the wire protocol stays in include/sloplogd.h. There is no
  * third-party code and no memory-mapped state: every record is encoded into a
- * fixed bound, written once and fsynced.
+ * fixed bound and written once, and journal_sync() makes what was written safe.
  */
 
 #include <errno.h>
@@ -417,6 +417,7 @@ int journal_open(struct journal_store *store, const char *dir,
         return -1;
     }
     store->current_size = (unsigned long long)st.st_size;
+    store->synced_size = store->current_size;
 
     for (suffix = store->keep_files > 1 ? store->keep_files - 1 : 0; suffix > 0;
          suffix--) {
@@ -457,6 +458,7 @@ static int journal_rotate(struct journal_store *store)
         if (ftruncate(store->fd, 0) != 0 || lseek(store->fd, 0, SEEK_SET) < 0)
             return -1;
         store->current_size = 0;
+        store->synced_size = 0;
         (void)fsync(store->fd);
         return 0;
     }
@@ -500,28 +502,73 @@ static int journal_rotate(struct journal_store *store)
         return -1;
     }
     store->current_size = 0;
+    store->synced_size = 0;
     sync_directory(store->dir);
     return 0;
+}
+
+/* Cut the active file back to `size` after a failed write or fsync. Keeps errno. */
+static void cut_back(struct journal_store *store, unsigned long long size)
+{
+    int saved = errno;
+
+    (void)ftruncate(store->fd, (off_t)size);
+    (void)lseek(store->fd, (off_t)size, SEEK_SET);
+    store->current_size = size;
+    errno = saved;
+}
+
+int journal_sync(struct journal_store *store)
+{
+    int failed;
+
+    if (store->unsynced == 0)
+        return 0;
+#ifdef SLOPLOG_TEST
+    if (test_fsync_error != 0) {
+        errno = test_fsync_error;
+        test_fsync_error = 0;
+        failed = 1;
+    } else
+#endif
+        failed = fsync(store->fd) != 0;
+    if (failed) {
+        store->disk_drops += store->unsynced;
+        cut_back(store, store->synced_size);
+    }
+    store->synced_size = store->current_size;
+    store->unsynced = 0;
+    return failed ? -1 : 0;
+}
+
+/* Whether the active file has no room for a record of `length` bytes. */
+static int is_full(const struct journal_store *store, size_t length)
+{
+    return store->current_size != 0 &&
+           (length > store->max_file_size ||
+            store->current_size > store->max_file_size - length);
 }
 
 int journal_append(struct journal_store *store, struct journal_record *record)
 {
     unsigned char buffer[JOURNAL_RECORD_MAX];
     size_t length;
-    int saved;
 
     if (store->fd < 0) {
+        store->disk_drops++;
         errno = EBADF;
         return -1;
     }
     record->seq = store->next_seq;
-    if (journal_encode(record, buffer, sizeof buffer, &length) != 0)
+    if (journal_encode(record, buffer, sizeof buffer, &length) != 0) {
+        store->disk_drops++;
         return -1;
-
-    if (store->current_size != 0 &&
-        (length > store->max_file_size ||
-         store->current_size > store->max_file_size - length)) {
-        if (journal_rotate(store) != 0) {
+    }
+    if (is_full(store, length)) {
+        /* Rotation closes the file. Records lost here are counted there. If the sync fails, it
+         * also makes room, and then a rotation would only throw older records away. */
+        (void)journal_sync(store);
+        if (is_full(store, length) && journal_rotate(store) != 0) {
             store->disk_drops++;
             return -1;
         }
@@ -536,17 +583,9 @@ int journal_append(struct journal_store *store, struct journal_record *record)
 #endif
     if (slop_write_all(store->fd, buffer, length) != 0)
         goto fail;
-#ifdef SLOPLOG_TEST
-    if (test_fsync_error != 0) {
-        errno = test_fsync_error;
-        test_fsync_error = 0;
-        goto fail;
-    }
-#endif
-    if (fsync(store->fd) != 0)
-        goto fail;
 
     store->current_size += length;
+    store->unsynced++;
     if (store->next_seq == ~0ULL)
         store->next_seq = 1;
     else
@@ -554,11 +593,8 @@ int journal_append(struct journal_store *store, struct journal_record *record)
     return 0;
 
 fail:
-    saved = errno;
-    (void)ftruncate(store->fd, (off_t)store->current_size);
-    (void)lseek(store->fd, (off_t)store->current_size, SEEK_SET);
+    cut_back(store, store->current_size);
     store->disk_drops++;
-    errno = saved;
     return -1;
 }
 

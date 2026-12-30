@@ -291,6 +291,47 @@ def kept_requests():
     stop_logd(logd)
 
 
+WRITERS = {
+    # Much more in one write than the daemon takes from the socket at once.
+    "log.sock": "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(sys.argv[1])\n"
+                "block = b'RECORD 1 7 endless out 5\\ntick\\n' * 5000\n"
+                "while True: s.sendall(block)",
+    "dev.log": "s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.connect(sys.argv[1])\n"
+               "while True: s.send(b'endless\\ntick')",
+}
+
+
+def endless_writers():
+    """A query is answered while somebody writes without a pause (issue #3)."""
+    logd = start_logd(env(journal=WORK / "endless"))
+    for name, code in WRITERS.items():
+        writers = [subprocess.Popen([sys.executable, "-c", "import socket, sys\n" + code,
+                                     str(WORK / name)], stderr=subprocess.DEVNULL)
+                   for _ in range(4)]
+        source = "service=endless" if name == "log.sock" else "ident=endless"
+        slowest = 0.0
+        try:
+            wait_until(lambda: has_payload(b"tick\n" if name == "log.sock" else b"tick",
+                                           source, "tail=1"))
+            for _ in range(5):
+                before = time.monotonic()
+                entries, _ = journal_state(source, "tail=5")
+                slowest = max(slowest, time.monotonic() - before)
+                if len(entries) != 5:
+                    slowest = float("inf")
+                    break
+            alive = all(writer.poll() is None for writer in writers)
+        finally:
+            for writer in writers:
+                writer.kill()
+                writer.wait()
+        # In a virtual machine it is far below a second. A loaded computer gets more time.
+        check(f"queries are answered while {name} is written without a pause",
+              alive and slowest < POLL_TIMEOUT, f"slowest {slowest:.1f} s, writers alive: {alive}")
+        print(f"sloplogd-test: the slowest query during writes to {name}: {slowest:.2f} s")
+    stop_logd(logd)
+
+
 def fields_of(entry):
     return (entry.timestamp, entry.pid, entry.uid, entry.gid, entry.origin, entry.service,
             entry.ident, entry.stream, entry.payload)
@@ -353,6 +394,7 @@ def main():
         stop_logd(deep_logd)
 
     kept_requests()
+    endless_writers()
 
     logd = start_logd()
     ingest_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

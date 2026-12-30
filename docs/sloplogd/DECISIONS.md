@@ -1,5 +1,38 @@
 # sloplogd decisions
 
+## sloplogd-001 — Records that arrive together share one `fsync`
+
+- **Date:** 2026-12-30 · **Status:** implemented. Amends D-053: "Each record is written with one
+  `write(2)` and `fsync(2)`".
+- **Problem:** `sloplogd` read from a writer until its socket was empty, with one `fsync` for each
+  record. A service that writes without a pause fills the socket faster, so the daemon never
+  looked at its readers again: `sloplog` got no answer until the service was stopped.
+- **Choice:** each round of the main loop answers one query, reads at most 16 datagrams from
+  `/dev/log` and does one `read(2)` of at most 4,352 bytes for each root-only writer. Then it syncs each
+  ring that got records, once. Rotation syncs first, because it closes the file.
+- **What stays true:**
+  - A query shows only records that are synced, and nothing more is read from a root-only writer
+    before its earlier records are synced or counted as lost. The protocol has no acknowledgement.
+    All that `slopinit` can notice is that the socket has room again, and that comes no earlier than before.
+  - A power cut loses what is in the sockets and, of each root-only writer, what came with one `read(2)`.
+    Those records were already in the daemon's memory together before this change.
+  - Every record has its own checksum and goes to the file in order. After a power cut the journal is
+    readable up to the last complete record, and what was synced stays.
+- **What changes:**
+  - Up to 16 datagrams of `/dev/log` can be read but not synced yet. It was one. Their senders never
+    learned whether a message was stored.
+  - When an `fsync` fails, all records that share it are cut off and counted in `disk_drops`. It was
+    one record. Their sequence numbers are not used again, so a gap in the numbers is possible.
+  - `disk_drops` also counts records that come while the file could not be opened again after a
+    failed rotation. Only `trusted_drops` and `untrusted_drops` had them.
+- **Not chosen:** a time limit before a sync (a record would wait although nothing else comes), a larger
+  buffer (more to lose in a power cut), `fdatasync` (the size of the file changes with each
+  record, so it saves nothing), and a second thread or process for queries (rotation renames the files
+  that it reads).
+- **Measured** in a virtual machine: the disk needs about 6 ms for an `fsync`. Short records: 120 to 170 a second before,
+  about 7,000 to 11,000 after. `sloplog -n 5` while a service prints in an endless loop: no answer in 30 s before,
+  0.06 to 0.54 s after, with one and with two processors.
+
 ## D-223 — Separate trusted and untrusted journal retention rings
 
 **Date:** 2026-12-20 (#115). **Owner policy:** trusted records use their own
@@ -61,7 +94,8 @@ Those with a number `D-NNN` were made in Slopinux/slopinux; the rules and the in
   - Files live in `/var/log/slop/` (directory created if needed) as `journal.log` plus
     `journal.log.1` … `journal.log.(keep_files-1)`, newest first. `keep_files` counts the
     active file and the rotated files, so the default 4 keeps at most four files. Each
-    record is written with one `write(2)` and `fsync(2)`; the active file is mode 0600.
+    record is written with one `write(2)` and `fsync(2)` *(amended by sloplogd-001: records that
+    arrive together share the `fsync(2)`)*; the active file is mode 0600.
   - Record format: 48-byte little-endian header (magic `SLOPJNL1`, total length, CRC32C of
     bytes 16..total-1, sequence, realtime nanoseconds, pid, uid, gid, origin, stream,
     service length, ident length) followed by service, ident and payload bytes. A record

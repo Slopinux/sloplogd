@@ -367,6 +367,41 @@ static int write_file(const char *path, const char *data, size_t length)
 }
 
 /* Several records share one fsync (sloplogd-001). */
+/* The sync before a rotation can fail. If the next record then has room, nothing is rotated: the
+ * records that were safe stay, in a journal of one file and in the oldest of several. */
+static void test_room_after_failure(const char *dir, unsigned int files)
+{
+    struct journal_store store;
+    struct walk_state state;
+    char big[3971];
+    unsigned long long last;
+
+    memset(big, 'x', sizeof big - 1);
+    big[sizeof big - 1] = '\0';
+    clean_store(dir);
+    check(journal_open(&store, dir, 8192, files) == 0, "open a journal for a failed sync before a rotation");
+    if (store.fd < 0)
+        return;
+    if (files > 1) { /* the oldest file, which a rotation would remove */
+        add_text(&store, "old", big);
+        add_text(&store, "old", big);
+    }
+    add_text(&store, "test", big);
+    append_text(&store, "test", big);
+    journal_test_fail_next_fsync(EIO);
+    append_text(&store, "test", "this one has room when the second one is gone, and needs it "
+                "only as long as that is there; so it is long enough: 0123456789012345678901234567890123456789");
+    last = store.next_seq - 1;
+    check(store.disk_drops == 1, "only the record that was not synced is lost");
+    check(journal_sync(&store) == 0, "sync after the failure");
+    journal_close(&store);
+    check(journal_open(&store, dir, 8192, files) == 0, "open that journal again");
+    check(walk_records(&store, NULL, &state) == (files > 1 ? 4U : 2U) && state.first_seq == 1 &&
+              state.last_seq == last,
+          "what was safe before a failed sync stays when the next record has room");
+    journal_close(&store);
+}
+
 static void test_batch(const char *dir)
 {
     struct journal_store store;
@@ -446,6 +481,8 @@ static void test_batch(const char *dir)
               state.first_seq == whole + 1,
           "a failed sync at a rotation does not lose the next record");
     journal_close(&store);
+    test_room_after_failure(dir, 1);
+    test_room_after_failure(dir, 2);
 }
 
 int main(int argc, char **argv)

@@ -541,6 +541,14 @@ int journal_sync(struct journal_store *store)
     return failed ? -1 : 0;
 }
 
+/* Whether the active file has no room for a record of `length` bytes. */
+static int is_full(const struct journal_store *store, size_t length)
+{
+    return store->current_size != 0 &&
+           (length > store->max_file_size ||
+            store->current_size > store->max_file_size - length);
+}
+
 int journal_append(struct journal_store *store, struct journal_record *record)
 {
     unsigned char buffer[JOURNAL_RECORD_MAX];
@@ -556,12 +564,11 @@ int journal_append(struct journal_store *store, struct journal_record *record)
         store->disk_drops++;
         return -1;
     }
-    if (store->current_size != 0 &&
-        (length > store->max_file_size ||
-         store->current_size > store->max_file_size - length)) {
-        /* Rotation closes the file. Records lost here are counted there. */
+    if (is_full(store, length)) {
+        /* Rotation closes the file. Records lost here are counted there. If the sync fails, it
+         * also makes room, and then a rotation would only throw older records away. */
         (void)journal_sync(store);
-        if (journal_rotate(store) != 0) {
+        if (is_full(store, length) && journal_rotate(store) != 0) {
             store->disk_drops++;
             return -1;
         }

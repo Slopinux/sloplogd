@@ -2,7 +2,7 @@
 
 # The version of the next release, only here: sloplogd does not print one. 0.1.0 is the package that
 # Slopinux/slopinux makes.
-RELEASE_VERSION  := 0.1.1
+RELEASE_VERSION  := 0.1.2
 RELEASE_PROGRAMS := sloplogd
 RELEASE_SOURCES  := LICENSE $(wildcard sloplogd/*.[ch]) sloplogd/include/sloplogd.h
 UBSAN_PROGRAMS   := sloplogd-ubsan ratelimit-test-ubsan journal-fuzz-ubsan
